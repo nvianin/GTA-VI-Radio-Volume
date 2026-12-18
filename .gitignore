@@ -1,0 +1,5 @@
+/target/
+*.log
+*.asi
+*.dll
+.DS_Store

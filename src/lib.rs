@@ -1,0 +1,444 @@
+//! GTA VI Radio Wheel Volume Control (`gta_vi_radio_volume.asi`)
+//!
+//! Zero-detour standalone ASI plugin for GTA VI (Xbox Series build 1.0.2.1 under VODKA/Larp/ViceHook):
+//! - Adjusts live vehicle radio emitter linear gain (`audVehicleRadioEmitter + 0x3B8`) cleanly
+//!   without altering master/dialogue/SFX volume.
+//! - Shows a genuine native GTA VI bottom-right `CUiPrompt` (`Radio Volume: 100%`) while holding
+//!   the Radio Wheel (`D-Pad Left`) via `type_mask |= 1 << 18` at `CUiPrompt + 0xC60`.
+//! - Controls:
+//!     - Gamepad: Hold `D-Pad Left` (Radio Wheel) + press `Y` -> cycle `Mute -> 25% -> 50% -> 75% -> 100% -> Mute`
+//!     - Keyboard: `Ctrl + PageUp` (+10%), `Ctrl + PageDown` (-10%), `Ctrl + M` (Mute toggle)
+
+use std::ffi::{c_void, CString};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+
+use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
+};
+use windows_sys::Win32::System::Memory::{
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOPY,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, Sleep};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+const DLL_PROCESS_ATTACH: u32 = 1;
+const DLL_PROCESS_DETACH: u32 = 0;
+
+// Verified GTA VI 1.0.2.1 RVAs
+const RVA_FN_TLS_INIT: usize = 0x055D_B994;
+const RVA_G_TLS_INDEX: usize = 0x06E0_8B2C;
+const RVA_TIMER_PAUSE_COUNTS: usize = 0x0744_62F0;
+const RVA_G_PLAYER_VEHICLE: usize = 0x0AB7_60C8;
+const RVA_GET_VEH_RADIO_EMITTER: usize = 0x04FD_45C0;
+const RVA_G_RADIO_AUDIO_ENTITY: usize = 0x0AB5_CDF8;
+const RVA_GET_EARBUDS_EMITTER: usize = 0x0064_3E00;
+
+// Native CUiPrompt RVAs
+const RVA_PROMPT_SYSTEM_PTR: usize = 0x09E2_5800;
+const RVA_PROMPT_GROUP_MGR_PTR: usize = 0x078A_EEE0;
+const RVA_PROMPT_REG_ORIENTATION: usize = 0x022D_D400;
+const RVA_PROMPT_UNREG_ORIENTATION: usize = 0x022D_D4E0;
+const ENTRY_PROMPT_REG_ORIENTATION: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57];
+const ENTRY_PROMPT_UNREG_ORIENTATION: &[u8] = &[0x56, 0x0F, 0xB7, 0x41, 0x28, 0x48, 0x85, 0xC0, 0x74, 0x71];
+const RVA_CONTROL_HASH_MAP: usize = 0x0AB7_7B90;
+const RVA_RAGE_ALLOC: usize = 0x04F9_7130;
+const RVA_UIPROMPT_PARAMS_CTOR: usize = 0x05A7_4910;
+const RVA_UIPROMPT_CTOR: usize = 0x0050_ADA0;
+const RVA_UIPROMPT_SET_FLAG: usize = 0x0050_8870;
+const RVA_UIPROMPT_SET_ENABLED: usize = 0x0050_88F0;
+const RVA_UIPROMPT_SET_ID: usize = 0x0050_8DB0;
+const RVA_UIPROMPT_ADD_CONTROL: usize = 0x0050_8D50;
+const RVA_UIPROMPT_SET_STD_MODE: usize = 0x056C_6780;
+const RVA_UIPROMPT_SET_TEXT_CSTR: usize = 0x056C_6710;
+const RVA_UIPROMPT_AFTER_SET_TEXT: usize = 0x0050_AC40;
+const RVA_UIPROMPT_REGISTER: usize = 0x0050_A080;
+const RVA_CONTROL_HASH_TO_INPUT: usize = 0x00B1_B050;
+
+const PROMPT_ID_VOL: u64 = 0x0000_0000_5256_4F4C; // "RVOL"
+const CTRL_Y: &[u32] = &[0xD51B_784F, 0x7C01_62C0]; // INPUT_CONTEXT_Y, INPUT_FRONTEND_Y
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static VOL_MILLI: AtomicI32 = AtomicI32::new(1000);
+static LAST_NONZERO: AtomicI32 = AtomicI32::new(1000);
+static VOL_PROMPT: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C, align(16))]
+struct AlignedPromptParams {
+    bytes: [u8; 0xC0],
+}
+
+#[inline]
+fn is_canon(p: usize) -> bool {
+    p >= 0x10000 && p < 0x0000_8000_0000_0000
+}
+
+fn is_mem(addr: usize, len: usize, write: bool) -> bool {
+    if !is_canon(addr) || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else { return false };
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { VirtualQuery(cur as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+            return false;
+        }
+        let mask = if write {
+            PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        } else {
+            PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        };
+        if (mbi.Protect & mask) == 0 {
+            return false;
+        }
+        let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if next <= cur { return false; }
+        cur = next;
+    }
+    true
+}
+
+unsafe fn tls_ready(base: usize) {
+    if !is_mem(base + RVA_G_TLS_INDEX, 4, false) { return; }
+    let arr: usize;
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) arr, options(nostack, readonly, preserves_flags)) };
+    let idx = unsafe { *((base + RVA_G_TLS_INDEX) as *const u32) } as usize;
+    let slot = arr.wrapping_add(idx * 8);
+    let block = if is_mem(slot, 8, false) { unsafe { *(slot as *const usize) } } else { 0 };
+    if !is_canon(block) || !is_mem(block + 8, 1, false) || unsafe { *((block + 8) as *const u8) } == 0 {
+        let init_fn: unsafe extern "system" fn() -> usize = unsafe { std::mem::transmute(base + RVA_FN_TLS_INIT) };
+        let _ = unsafe { init_fn() };
+    }
+}
+
+fn is_focused() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() { return false; }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+fn read_xinput() -> u16 {
+    let mut m = 0u16;
+    for i in 0..4u32 {
+        let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        if unsafe { XInputGetState(i, &mut st) } == 0 {
+            m |= st.Gamepad.wButtons;
+        }
+    }
+    m
+}
+
+unsafe fn set_prompt_flag(base: usize, p: usize, flag: u32, v: bool) {
+    let f: unsafe extern "win64" fn(usize, u32, u8) = unsafe { std::mem::transmute(base + RVA_UIPROMPT_SET_FLAG) };
+    unsafe { f(p, flag, v as u8) };
+}
+
+unsafe fn set_prompt_enabled(base: usize, p: usize, en: bool) {
+    let f: unsafe extern "win64" fn(usize, u8) = unsafe { std::mem::transmute(base + RVA_UIPROMPT_SET_ENABLED) };
+    unsafe { f(p, en as u8) };
+}
+
+unsafe fn set_prompt_text(base: usize, p: usize, label: &str) {
+    let Ok(cs) = CString::new(label) else { return };
+    let set_cstr: unsafe extern "win64" fn(usize, *const i8) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_UIPROMPT_SET_TEXT_CSTR) };
+    let after: unsafe extern "win64" fn(usize, u8) =
+        unsafe { std::mem::transmute(base + RVA_UIPROMPT_AFTER_SET_TEXT) };
+    if unsafe { set_cstr(p + 0xB50, cs.as_ptr()) } != 0 {
+        unsafe { *((p + 0x124) as *mut u8) |= 2 };
+    }
+    unsafe { after(p, 0) };
+}
+
+unsafe fn ensure_vol_prompt(base: usize) -> usize {
+    let cur = VOL_PROMPT.load(Ordering::Acquire);
+    if is_canon(cur) { return cur; }
+    if !is_mem(base + RVA_PROMPT_SYSTEM_PTR, 8, false) { return 0; }
+    let sys = unsafe { *((base + RVA_PROMPT_SYSTEM_PTR) as *const usize) };
+    if !is_canon(sys) { return 0; }
+
+    let map = base + RVA_CONTROL_HASH_MAP;
+    let resolve: unsafe extern "win64" fn(usize, *mut [u8; 4], u32) =
+        unsafe { std::mem::transmute(base + RVA_CONTROL_HASH_TO_INPUT) };
+    let mut ctrl = None;
+    for &h in CTRL_Y {
+        let mut out = [0u8; 4];
+        unsafe { resolve(map, &mut out, h) };
+        let id = u16::from_le_bytes([out[0], out[1]]);
+        let fl = out[2];
+        if id != 0 && fl != 0 {
+            ctrl = Some((id, fl));
+            break;
+        }
+    }
+    let Some((cid, cfl)) = ctrl else { return 0 };
+
+    let alloc: unsafe extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(base + RVA_RAGE_ALLOC) };
+    let p = unsafe { alloc(0xD00) };
+    if !is_canon(p) { return 0; }
+
+    let mut params = AlignedPromptParams { bytes: [0u8; 0xC0] };
+    let pctor: unsafe extern "win64" fn(*mut AlignedPromptParams) -> *mut AlignedPromptParams =
+        unsafe { std::mem::transmute(base + RVA_UIPROMPT_PARAMS_CTOR) };
+    let ctor: unsafe extern "win64" fn(usize, *const AlignedPromptParams) -> usize =
+        unsafe { std::mem::transmute(base + RVA_UIPROMPT_CTOR) };
+    let set_id: unsafe extern "win64" fn(usize, u64) = unsafe { std::mem::transmute(base + RVA_UIPROMPT_SET_ID) };
+    let set_std: unsafe extern "win64" fn(usize) = unsafe { std::mem::transmute(base + RVA_UIPROMPT_SET_STD_MODE) };
+    let add_c: unsafe extern "win64" fn(usize, u16, u8) -> u32 = unsafe { std::mem::transmute(base + RVA_UIPROMPT_ADD_CONTROL) };
+    let reg: unsafe extern "win64" fn(usize, usize) = unsafe { std::mem::transmute(base + RVA_UIPROMPT_REGISTER) };
+
+    unsafe {
+        pctor(&mut params);
+        ctor(p, &params);
+        set_prompt_flag(base, p, 0, false);
+        set_prompt_flag(base, p, 1, true);
+        set_prompt_flag(base, p, 61, true);
+        set_prompt_flag(base, p, 13, false);
+        std::ptr::write_volatile((p + 0xC7A) as *mut u16, 0);
+        let rf = std::ptr::read_volatile((p + 0xC7C) as *const u8);
+        std::ptr::write_volatile((p + 0xC7C) as *mut u8, rf | 0x02);
+        let tm = std::ptr::read_volatile((p + 0xC60) as *const u32);
+        std::ptr::write_volatile((p + 0xC60) as *mut u32, tm | (1u32 << 18));
+        set_id(p, PROMPT_ID_VOL);
+        set_std(p);
+        let _ = add_c(p, cid, cfl);
+        std::ptr::write_volatile((p + 0xC00) as *mut i32, 13);
+        std::ptr::write_volatile((p + 0xC04) as *mut u8, 1);
+        std::ptr::write_volatile((p + 0xBF8) as *mut i32, 0x7FFF_FFFF);
+        set_prompt_text(base, p, "Radio Volume: 100%");
+        set_prompt_enabled(base, p, false);
+        reg(sys, p);
+    }
+    VOL_PROMPT.store(p, Ordering::Release);
+    p
+}
+
+fn cycle_5step() {
+    let cur = VOL_MILLI.load(Ordering::Relaxed);
+    let next = if cur < 125 { 250 } else if cur < 375 { 500 } else if cur < 625 { 750 } else if cur < 875 { 1000 } else { 0 };
+    if next > 0 { LAST_NONZERO.store(next, Ordering::Relaxed); }
+    VOL_MILLI.store(next, Ordering::Release);
+}
+
+unsafe fn get_earbuds_emitter_if_equipped(base: usize) -> usize {
+    if !is_mem(base + RVA_G_RADIO_AUDIO_ENTITY, 8, false) {
+        return 0;
+    }
+    let g_radio = unsafe { *((base + RVA_G_RADIO_AUDIO_ENTITY) as *const usize) };
+    if !is_canon(g_radio) || !is_mem(g_radio + 0xFA0, 16, false) {
+        return 0;
+    }
+    let cap = unsafe { *((g_radio + 0xFA0) as *const u32) };
+    let tbl = unsafe { *((g_radio + 0xFA8) as *const usize) };
+    if cap == 0 || !is_canon(tbl) {
+        return 0;
+    }
+    let f: unsafe extern "C" fn(u32, usize) -> usize =
+        unsafe { std::mem::transmute(base + RVA_GET_EARBUDS_EMITTER) };
+    let em = unsafe { f(cap, tbl) };
+    if is_canon(em) && is_mem(em, 0x408, false) && unsafe { *((em + 0x3F4) as *const u32) } == 0xFFFF_FFFF {
+        em
+    } else {
+        0
+    }
+}
+
+fn worker(base: usize) {
+    unsafe { tls_ready(base) };
+    let mut prev_mask = 0u32;
+    let mut prev_vis = false;
+    let mut prev_pct = 999i32;
+    let mut horiz_handle: u32 = 0xFFFF_FFFF;
+    let orient_ok = is_mem(base + RVA_PROMPT_REG_ORIENTATION, 10, false)
+        && is_mem(base + RVA_PROMPT_UNREG_ORIENTATION, 10, false)
+        && unsafe {
+            std::slice::from_raw_parts((base + RVA_PROMPT_REG_ORIENTATION) as *const u8, 10)
+                == ENTRY_PROMPT_REG_ORIENTATION
+                && std::slice::from_raw_parts((base + RVA_PROMPT_UNREG_ORIENTATION) as *const u8, 10)
+                    == ENTRY_PROMPT_UNREG_ORIENTATION
+        };
+
+    while !SHUTDOWN.load(Ordering::Acquire) {
+        let paused = is_mem(base + RVA_TIMER_PAUSE_COUNTS, 8, false)
+            && unsafe { *((base + RVA_TIMER_PAUSE_COUNTS) as *const u64) } != 0;
+        let veh = if is_mem(base + RVA_G_PLAYER_VEHICLE, 8, false) {
+            unsafe { *((base + RVA_G_PLAYER_VEHICLE) as *const usize) }
+        } else {
+            0
+        };
+        let in_veh = is_canon(veh);
+        let eb_em = if !in_veh && !paused {
+            unsafe { get_earbuds_emitter_if_equipped(base) }
+        } else {
+            0
+        };
+        let has_earbuds = is_canon(eb_em);
+        let can_control = in_veh || has_earbuds;
+
+        if can_control && !paused {
+            let em = if in_veh {
+                let get_em: unsafe extern "C" fn(usize) -> usize =
+                    unsafe { std::mem::transmute(base + RVA_GET_VEH_RADIO_EMITTER) };
+                let e = unsafe { get_em(veh) };
+                if is_canon(e) && is_mem(e, 0x3F0, false) && unsafe { *((e + 0x3E8) as *const usize) } == veh {
+                    e
+                } else {
+                    0
+                }
+            } else {
+                eb_em
+            };
+            if is_canon(em) && is_mem(em + 0x3B8, 4, true) {
+                let target = VOL_MILLI.load(Ordering::Relaxed).clamp(0, 1000) as f32 / 1000.0;
+                let fade_state = unsafe { *((em + 0x390) as *const u32) };
+                let cur = unsafe { *((em + 0x3B8) as *const f32) };
+                if cur.is_finite() && ((fade_state == 4 && (cur - target).abs() > 0.002) || cur > target + 0.002) {
+                    unsafe { *((em + 0x3B8) as *mut f32) = target };
+                }
+            }
+        }
+
+        const RVA_WHEEL_MODAL_ACTIVE_COUNT: usize = 0x0745_178C;
+        let wheel_ui_open = is_mem(base + RVA_WHEEL_MODAL_ACTIVE_COUNT, 4, false)
+            && unsafe { *((base + RVA_WHEEL_MODAL_ACTIVE_COUNT) as *const u32) } > 0;
+        let kbd_focused = is_focused() && !paused;
+        let pad = if !paused { read_xinput() } else { 0 };
+        let wheel_held = can_control && !paused && wheel_ui_open && (pad & 0x0004) != 0;
+
+        let p = unsafe { ensure_vol_prompt(base) };
+        if is_canon(p) {
+            let pct = ((VOL_MILLI.load(Ordering::Relaxed).clamp(0, 1000) + 5) / 10).clamp(0, 100);
+            if pct != prev_pct {
+                prev_pct = pct;
+                let lbl = if pct == 0 {
+                    "Radio Volume: Mute".to_string()
+                } else {
+                    format!("Radio Volume: {pct}%")
+                };
+                unsafe { set_prompt_text(base, p, &lbl) };
+            }
+            if wheel_held != prev_vis {
+                prev_vis = wheel_held;
+                unsafe {
+                    set_prompt_flag(base, p, 0, wheel_held);
+                    set_prompt_enabled(base, p, wheel_held);
+                }
+                if orient_ok && is_mem(base + RVA_PROMPT_GROUP_MGR_PTR, 8, false) {
+                    let mgr = unsafe { *((base + RVA_PROMPT_GROUP_MGR_PTR) as *const usize) };
+                    if is_canon(mgr) && is_mem(mgr + 0xB2A, 4, false) {
+                        if wheel_held && horiz_handle == 0xFFFF_FFFF {
+                            let reg: unsafe extern "win64" fn(usize, u32) -> u32 =
+                                unsafe { std::mem::transmute(base + RVA_PROMPT_REG_ORIENTATION) };
+                            horiz_handle = unsafe { reg(mgr, 1) };
+                        } else if !wheel_held && horiz_handle != 0xFFFF_FFFF {
+                            let unreg: unsafe extern "win64" fn(usize, *mut u32) =
+                                unsafe { std::mem::transmute(base + RVA_PROMPT_UNREG_ORIENTATION) };
+                            unsafe { unreg(mgr, &mut horiz_handle) };
+                            horiz_handle = 0xFFFF_FFFF;
+                        }
+                    }
+                }
+            }
+        }
+
+        if can_control && !paused {
+            let ctrl = kbd_focused && unsafe { GetAsyncKeyState(0x11) } < 0;
+            let k_cyc = wheel_held && (pad & 0x8000) != 0;
+            let k_up = ctrl && unsafe { GetAsyncKeyState(0x21) } < 0;   // Ctrl+PageUp
+            let k_dn = ctrl && unsafe { GetAsyncKeyState(0x22) } < 0;   // Ctrl+PageDown
+            let k_mute = ctrl && unsafe { GetAsyncKeyState(0x4D) } < 0; // Ctrl+M
+            let mask = (k_cyc as u32) | ((k_up as u32) << 1) | ((k_dn as u32) << 2) | ((k_mute as u32) << 3);
+            let rising = mask & !prev_mask;
+            prev_mask = mask;
+            if (rising & 1) != 0 {
+                cycle_5step();
+            } else if (rising & 2) != 0 {
+                let v = (VOL_MILLI.load(Ordering::Relaxed) + 100).min(1000);
+                LAST_NONZERO.store(v, Ordering::Relaxed);
+                VOL_MILLI.store(v, Ordering::Release);
+            } else if (rising & 4) != 0 {
+                let v = (VOL_MILLI.load(Ordering::Relaxed) - 100).max(0);
+                if v > 0 { LAST_NONZERO.store(v, Ordering::Relaxed); }
+                VOL_MILLI.store(v, Ordering::Release);
+            } else if (rising & 8) != 0 {
+                let cur = VOL_MILLI.load(Ordering::Relaxed);
+                if cur > 0 {
+                    LAST_NONZERO.store(cur, Ordering::Relaxed);
+                    VOL_MILLI.store(0, Ordering::Release);
+                } else {
+                    let r = LAST_NONZERO.load(Ordering::Relaxed).clamp(100, 1000);
+                    VOL_MILLI.store(r, Ordering::Release);
+                }
+            }
+        } else {
+            prev_mask = 0;
+        }
+        unsafe { Sleep(30) };
+    }
+}
+
+fn find_gtavi_image_base() -> usize {
+    const RVA_VT_TEXT_OBJ: usize = 0x0650_1A20;
+    const RVA_VT_TEXT_FIRST: usize = 0x0375_6740;
+    let pid = unsafe { GetCurrentProcessId() };
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return 0;
+    }
+    let mut me: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+    me.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+    let mut found = 0usize;
+    if unsafe { Module32FirstW(snap, &mut me) } != 0 {
+        loop {
+            let base = me.modBaseAddr as usize;
+            let size = me.modBaseSize as usize;
+            if size >= 0x0700_0000
+                && is_mem(base, 0x1000, false)
+                && unsafe { std::ptr::read_unaligned(base as *const u16) } == 0x5A4D
+                && is_mem(base + RVA_VT_TEXT_OBJ, 8, false)
+                && unsafe { *((base + RVA_VT_TEXT_OBJ) as *const usize) } == base + RVA_VT_TEXT_FIRST
+            {
+                found = base;
+                break;
+            }
+            if unsafe { Module32NextW(snap, &mut me) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+    found
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllMain(_hmod: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+    match reason {
+        DLL_PROCESS_ATTACH => {
+            let _ = std::thread::Builder::new()
+                .name("gta_vi_radio_vol".to_string())
+                .spawn(|| {
+                    for _ in 0..300 {
+                        let base = find_gtavi_image_base();
+                        if is_canon(base) {
+                            worker(base);
+                            return;
+                        }
+                        unsafe { Sleep(250) };
+                    }
+                });
+        }
+        DLL_PROCESS_DETACH => SHUTDOWN.store(true, Ordering::Release),
+        _ => {}
+    }
+    1
+}
