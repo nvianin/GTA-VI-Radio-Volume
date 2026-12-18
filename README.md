@@ -5,7 +5,7 @@ Lightweight, **zero-detour** standalone `.asi` plugin for **GTA VI** (Xbox Serie
 ## Features
 
 - **Vehicles & Earbuds Linear Emitter Gain** — drives `audVehicleRadioEmitter + 0x3B8` (bound to `g_PlayerVehicle`) and `audEarbudsRadioEmitter + 0x3B8` (when wearing Earbuds on foot), leaving world/portable radios and dialogue untouched.
-- **Native GTA VI `CUiPrompt` on the Radio Wheel** — displays `Volume: 100%` (bound to `Y`) in GTA VI's native horizontal bottom-row HUD (`0x022D_D400`) only while the Radio Wheel is actually open (`0x0745_178C > 0`, never firing during radio-locked missions), using `type_mask |= 1 << 18` in `CPromptSystem::CheckPromptRejection`.
+- **Native GTA VI `CUiPrompt` on the Radio Wheel** — displays `Radio Volume: 100%` (bound to `Y`) in GTA VI's native horizontal bottom-row HUD (`0x022D_D400`) only while `hud_quick_select` (`0x2C79_0E9C` in `CUiHudManager 0x0999_ABD8`) is actually open (never firing during radio-locked missions), using `type_mask |= 1 << 18` in `CPromptSystem::CheckPromptRejection`.
 - **Zero Code Detours** — no `.text` patches, compatible with every other radio/HUD mod.
 
 ## Controls
