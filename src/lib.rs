@@ -55,6 +55,15 @@ const RVA_PROMPT_REG_ORIENTATION: usize = 0x022D_D400;
 const RVA_PROMPT_UNREG_ORIENTATION: usize = 0x022D_D4E0;
 const ENTRY_PROMPT_REG_ORIENTATION: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57];
 const ENTRY_PROMPT_UNREG_ORIENTATION: &[u8] = &[0x56, 0x0F, 0xB7, 0x41, 0x28, 0x48, 0x85, 0xC0, 0x74, 0x71];
+// RetainedUI (`fwuiSystemManager` -> `MV_ButtonPrompts` -> `SP_SpacerStack`) bottom-left anchor:
+// Anchors native wheel prompts to `HALIGN_LEFT, leftMargin = 64.0` while the Radio Wheel is open in a vehicle
+// (the minimap hides automatically when the wheel opens), keeping prompts 100% clear of the bottom-right Vehicle Stats card!
+const RVA_GAME_UI_ROOT_PTR: usize = 0x0999_ABB0;
+const FWUI_SYS_MGR_DELTA: usize = 0x7058;
+const RVA_UI_INVALIDATE_LAYOUT: usize = 0x00CD_CEB0;
+const ENTRY_UI_INVALIDATE_LAYOUT: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x49, 0x70];
+const HASH_SP_SPACER_STACK: u32 = 0xF26B_8A3A;
+const HASH_PAN_PROMPT_POS: u32 = 0x817F_94DE;
 const RVA_CONTROL_HASH_MAP: usize = 0x0AB7_7B90;
 const RVA_RAGE_ALLOC: usize = 0x04F9_7130;
 const RVA_UIPROMPT_PARAMS_CTOR: usize = 0x05A7_4910;
@@ -77,6 +86,7 @@ static VOL_MILLI: AtomicI32 = AtomicI32::new(1000);
 static LAST_NONZERO: AtomicI32 = AtomicI32::new(1000);
 static VOL_DIRTY: AtomicBool = AtomicBool::new(false);
 static VOL_PROMPT: AtomicUsize = AtomicUsize::new(0);
+static CACHED_SPACER: AtomicUsize = AtomicUsize::new(0);
 static SHARED_PROMPT_MUTEX: AtomicUsize = AtomicUsize::new(0);
 
 /// Cross-DLL guard shared with `GTA-VI-YouTube-Music-Radio` to serialize `CPromptSystem::Register`
@@ -273,6 +283,95 @@ unsafe fn ensure_vol_prompt(base: usize) -> usize {
     p
 }
 
+unsafe fn find_button_prompts_spacer(base: usize) -> Option<usize> {
+    let cached = CACHED_SPACER.load(Ordering::Acquire);
+    if is_canon(cached)
+        && is_mem(cached + 0x134, 4, false)
+        && unsafe { *((cached + 0x134) as *const u32) } == HASH_SP_SPACER_STACK
+    {
+        return Some(cached);
+    }
+    if !is_mem(base + RVA_GAME_UI_ROOT_PTR, 8, false) {
+        return None;
+    }
+    let root_off = unsafe { *((base + RVA_GAME_UI_ROOT_PTR) as *const usize) };
+    if !is_canon(root_off) {
+        return None;
+    }
+    let sys_mgr = root_off.wrapping_add(FWUI_SYS_MGR_DELTA);
+    if !is_mem(sys_mgr + 0x1C, 0x10, false) {
+        return None;
+    }
+    let total = unsafe { *((sys_mgr + 0x1C) as *const u32) } as usize;
+    let sys_arr = unsafe { *((sys_mgr + 0x20) as *const usize) };
+    if total == 0 || total > 128 || !is_canon(sys_arr) || !is_mem(sys_arr, total * 8, false) {
+        return None;
+    }
+    for i in 0..total {
+        let sys = unsafe { *((sys_arr + i * 8) as *const usize) };
+        if !is_canon(sys) || !is_mem(sys + 0x12E4, 0x20, false) {
+            continue;
+        }
+        let cnt = unsafe { *((sys + 0x12E4) as *const u32) } as usize;
+        let arr = unsafe { *((sys + 0x12E8) as *const usize) };
+        let flags = unsafe { *((sys + 0x12F8) as *const usize) };
+        if cnt == 0 || cnt > 65_536 || !is_canon(arr) || !is_mem(arr, cnt * 8, false) {
+            continue;
+        }
+        let flags_ok = is_canon(flags) && is_mem(flags, cnt, false);
+        for j in 0..cnt {
+            if flags_ok && (unsafe { *((flags + j) as *const u8) } & 4) != 0 {
+                continue;
+            }
+            let obj = unsafe { *((arr + j * 8) as *const usize) };
+            if !is_canon(obj) || !is_mem(obj, 0x140, false) {
+                continue;
+            }
+            if unsafe { *((obj + 0x134) as *const u32) } == HASH_SP_SPACER_STACK {
+                let par = unsafe { *((obj + 0x70) as *const usize) };
+                if is_canon(par)
+                    && is_mem(par + 0x134, 4, false)
+                    && unsafe { *((par + 0x134) as *const u32) } == HASH_PAN_PROMPT_POS
+                {
+                    CACHED_SPACER.store(obj, Ordering::Release);
+                    return Some(obj);
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn set_prompt_strip_left(base: usize, layout_ok: bool, anchor_left: bool) {
+    if !layout_ok {
+        return;
+    }
+    let Some(spacer) = (unsafe { find_button_prompts_spacer(base) }) else {
+        return;
+    };
+    if !is_mem(spacer + 0x30, 0x38, true) {
+        return;
+    }
+    let target_ha: i32 = if anchor_left { 0 } else { 2 }; // HALIGN_LEFT vs HALIGN_RIGHT
+    let target_lm: f32 = if anchor_left { 64.0 } else { 0.0 };
+    let lm_ptr = (spacer + 0x30) as *mut f32;
+    let rm_ptr = (spacer + 0x38) as *mut f32;
+    let ha_ptr = (spacer + 0x60) as *mut i32;
+    let cur_lm = unsafe { *lm_ptr };
+    let cur_rm = unsafe { *rm_ptr };
+    let cur_ha = unsafe { *ha_ptr };
+    if cur_ha != target_ha || (cur_lm - target_lm).abs() > 0.5 || cur_rm.abs() > 0.5 {
+        unsafe {
+            *ha_ptr = target_ha;
+            *lm_ptr = target_lm;
+            *rm_ptr = 0.0;
+            let inv: unsafe extern "win64" fn(usize) =
+                std::mem::transmute(base + RVA_UI_INVALIDATE_LAYOUT);
+            inv(spacer);
+        }
+    }
+}
+
 fn cycle_5step() {
     let cur = VOL_MILLI.load(Ordering::Relaxed);
     let next = if cur < 125 { 250 } else if cur < 375 { 500 } else if cur < 625 { 750 } else if cur < 875 { 1000 } else { 0 };
@@ -370,6 +469,7 @@ fn worker(base: usize) {
     let mut prev_vis = false;
     let mut prev_pct = 999i32;
     let mut horiz_handle: u32 = 0xFFFF_FFFF;
+    let mut anchored_left = false;
     let orient_ok = is_mem(base + RVA_PROMPT_REG_ORIENTATION, 10, false)
         && is_mem(base + RVA_PROMPT_UNREG_ORIENTATION, 10, false)
         && unsafe {
@@ -377,6 +477,11 @@ fn worker(base: usize) {
                 == ENTRY_PROMPT_REG_ORIENTATION
                 && std::slice::from_raw_parts((base + RVA_PROMPT_UNREG_ORIENTATION) as *const u8, 10)
                     == ENTRY_PROMPT_UNREG_ORIENTATION
+        };
+    let layout_ok = is_mem(base + RVA_UI_INVALIDATE_LAYOUT, 12, false)
+        && unsafe {
+            std::slice::from_raw_parts((base + RVA_UI_INVALIDATE_LAYOUT) as *const u8, 12)
+                == ENTRY_UI_INVALIDATE_LAYOUT
         };
 
     while !SHUTDOWN.load(Ordering::Acquire) {
@@ -467,6 +572,16 @@ fn worker(base: usize) {
                     }
                 }
             }
+            let want_left = wheel_held && in_veh;
+            if want_left && !anchored_left {
+                let _guard = SharedPromptGuard::lock();
+                unsafe { set_prompt_strip_left(base, layout_ok, true) };
+                anchored_left = true;
+            } else if !wheel_ui_open && anchored_left {
+                let _guard = SharedPromptGuard::lock();
+                unsafe { set_prompt_strip_left(base, layout_ok, false) };
+                anchored_left = false;
+            }
         }
 
         if can_control && !paused {
@@ -514,6 +629,10 @@ fn worker(base: usize) {
             set_prompt_flag(base, p, 0, false);
             set_prompt_enabled(base, p, false);
         }
+    }
+    if anchored_left {
+        let _guard = SharedPromptGuard::lock();
+        unsafe { set_prompt_strip_left(base, layout_ok, false) };
     }
     if horiz_handle != 0xFFFF_FFFF && orient_ok && is_mem(base + RVA_PROMPT_GROUP_MGR_PTR, 8, false) {
         let mgr = unsafe { *((base + RVA_PROMPT_GROUP_MGR_PTR) as *const usize) };

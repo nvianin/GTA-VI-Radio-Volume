@@ -1,6 +1,6 @@
 [package]
 name = "gta_vi_radio_volume"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "In-game Vehicle & Earbuds Radio Wheel volume control (Mute / 25% / 50% / 75% / 100%) with native GTA VI horizontal CUiPrompt (build 1.0.2.1)"
 license = "MIT"
