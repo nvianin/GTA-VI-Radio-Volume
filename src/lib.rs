@@ -12,9 +12,12 @@
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
 };
 use windows_sys::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE, PAGE_EXECUTE_READ,
@@ -22,6 +25,13 @@ use windows_sys::Win32::System::Memory::{
     PAGE_READWRITE, PAGE_WRITECOPY,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, Sleep};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> HANDLE;
+    fn ReleaseMutex(handle: HANDLE) -> i32;
+    fn WaitForSingleObject(handle: HANDLE, ms: u32) -> u32;
+}
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -65,7 +75,46 @@ const CTRL_Y: &[u32] = &[0xD51B_784F, 0x7C01_62C0]; // INPUT_CONTEXT_Y, INPUT_FR
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static VOL_MILLI: AtomicI32 = AtomicI32::new(1000);
 static LAST_NONZERO: AtomicI32 = AtomicI32::new(1000);
+static VOL_DIRTY: AtomicBool = AtomicBool::new(false);
 static VOL_PROMPT: AtomicUsize = AtomicUsize::new(0);
+static SHARED_PROMPT_MUTEX: AtomicUsize = AtomicUsize::new(0);
+
+/// Cross-DLL guard shared with `GTA-VI-YouTube-Music-Radio` to serialize `CPromptSystem::Register`
+/// and `g_PromptGroupMgr` horizontal orientation refcount calls.
+struct SharedPromptGuard(HANDLE);
+
+impl SharedPromptGuard {
+    fn lock() -> Self {
+        let mut raw = SHARED_PROMPT_MUTEX.load(Ordering::Acquire);
+        if raw == 0 {
+            let name: Vec<u16> = "Local\\GTAVI_UiPrompt_Sync\0".encode_utf16().collect();
+            let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if !h.is_null() {
+                let h_usize = h as usize;
+                match SHARED_PROMPT_MUTEX.compare_exchange(0, h_usize, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => raw = h_usize,
+                    Err(prev) => {
+                        unsafe { CloseHandle(h) };
+                        raw = prev;
+                    }
+                }
+            }
+        }
+        let h = raw as HANDLE;
+        if !h.is_null() {
+            let _ = unsafe { WaitForSingleObject(h, 200) };
+        }
+        Self(h)
+    }
+}
+
+impl Drop for SharedPromptGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ReleaseMutex(self.0) };
+        }
+    }
+}
 
 #[repr(C, align(16))]
 struct AlignedPromptParams {
@@ -212,11 +261,12 @@ unsafe fn ensure_vol_prompt(base: usize) -> usize {
         set_id(p, PROMPT_ID_VOL);
         set_std(p);
         let _ = add_c(p, cid, cfl);
-        std::ptr::write_volatile((p + 0xC00) as *mut i32, 13);
+        std::ptr::write_volatile((p + 0xC00) as *mut i32, 14);
         std::ptr::write_volatile((p + 0xC04) as *mut u8, 1);
         std::ptr::write_volatile((p + 0xBF8) as *mut i32, 0x7FFF_FFFF);
         set_prompt_text(base, p, "Radio Volume: 100%");
         set_prompt_enabled(base, p, false);
+        let _guard = SharedPromptGuard::lock();
         reg(sys, p);
     }
     VOL_PROMPT.store(p, Ordering::Release);
@@ -228,6 +278,7 @@ fn cycle_5step() {
     let next = if cur < 125 { 250 } else if cur < 375 { 500 } else if cur < 625 { 750 } else if cur < 875 { 1000 } else { 0 };
     if next > 0 { LAST_NONZERO.store(next, Ordering::Relaxed); }
     VOL_MILLI.store(next, Ordering::Release);
+    VOL_DIRTY.store(true, Ordering::Release);
 }
 
 unsafe fn get_earbuds_emitter_if_equipped(base: usize) -> usize {
@@ -360,10 +411,18 @@ fn worker(base: usize) {
             };
             if is_canon(em) && is_mem(em + 0x3B8, 4, true) {
                 let target = VOL_MILLI.load(Ordering::Relaxed).clamp(0, 1000) as f32 / 1000.0;
-                let fade_state = unsafe { *((em + 0x390) as *const u32) };
-                let cur = unsafe { *((em + 0x3B8) as *const f32) };
-                if cur.is_finite() && ((fade_state == 4 && (cur - target).abs() > 0.002) || cur > target + 0.002) {
-                    unsafe { *((em + 0x3B8) as *mut f32) = target };
+                let dirty = VOL_DIRTY.load(Ordering::Acquire);
+                if target < 0.999 || dirty {
+                    let fade_state = unsafe { *((em + 0x390) as *const u32) };
+                    let cur = unsafe { *((em + 0x3B8) as *const f32) };
+                    if cur.is_finite() && ((fade_state == 4 && (cur - target).abs() > 0.002) || cur > target + 0.002) {
+                        unsafe { *((em + 0x3B8) as *mut f32) = target };
+                        if target >= 0.999 {
+                            VOL_DIRTY.store(false, Ordering::Release);
+                        }
+                    } else if target >= 0.999 && cur.is_finite() && (cur - target).abs() <= 0.002 {
+                        VOL_DIRTY.store(false, Ordering::Release);
+                    }
                 }
             }
         }
@@ -394,6 +453,7 @@ fn worker(base: usize) {
                 if orient_ok && is_mem(base + RVA_PROMPT_GROUP_MGR_PTR, 8, false) {
                     let mgr = unsafe { *((base + RVA_PROMPT_GROUP_MGR_PTR) as *const usize) };
                     if is_canon(mgr) && is_mem(mgr + 0xB2A, 4, false) {
+                        let _guard = SharedPromptGuard::lock();
                         if wheel_held && horiz_handle == 0xFFFF_FFFF {
                             let reg: unsafe extern "win64" fn(usize, u32) -> u32 =
                                 unsafe { std::mem::transmute(base + RVA_PROMPT_REG_ORIENTATION) };
@@ -424,10 +484,12 @@ fn worker(base: usize) {
                 let v = (VOL_MILLI.load(Ordering::Relaxed) + 100).min(1000);
                 LAST_NONZERO.store(v, Ordering::Relaxed);
                 VOL_MILLI.store(v, Ordering::Release);
+                VOL_DIRTY.store(true, Ordering::Release);
             } else if (rising & 4) != 0 {
                 let v = (VOL_MILLI.load(Ordering::Relaxed) - 100).max(0);
                 if v > 0 { LAST_NONZERO.store(v, Ordering::Relaxed); }
                 VOL_MILLI.store(v, Ordering::Release);
+                VOL_DIRTY.store(true, Ordering::Release);
             } else if (rising & 8) != 0 {
                 let cur = VOL_MILLI.load(Ordering::Relaxed);
                 if cur > 0 {
@@ -437,11 +499,30 @@ fn worker(base: usize) {
                     let r = LAST_NONZERO.load(Ordering::Relaxed).clamp(100, 1000);
                     VOL_MILLI.store(r, Ordering::Release);
                 }
+                VOL_DIRTY.store(true, Ordering::Release);
             }
         } else {
             prev_mask = 0;
         }
         unsafe { Sleep(30) };
+    }
+
+    // Cleanly hide prompt and release horizontal orientation refcount on worker exit
+    let p = VOL_PROMPT.load(Ordering::Acquire);
+    if is_canon(p) && prev_vis {
+        unsafe {
+            set_prompt_flag(base, p, 0, false);
+            set_prompt_enabled(base, p, false);
+        }
+    }
+    if horiz_handle != 0xFFFF_FFFF && orient_ok && is_mem(base + RVA_PROMPT_GROUP_MGR_PTR, 8, false) {
+        let mgr = unsafe { *((base + RVA_PROMPT_GROUP_MGR_PTR) as *const usize) };
+        if is_canon(mgr) && is_mem(mgr + 0xB2A, 4, false) {
+            let _guard = SharedPromptGuard::lock();
+            let unreg: unsafe extern "win64" fn(usize, *mut u32) =
+                unsafe { std::mem::transmute(base + RVA_PROMPT_UNREG_ORIENTATION) };
+            unsafe { unreg(mgr, &mut horiz_handle) };
+        }
     }
 }
 
@@ -479,9 +560,17 @@ fn find_gtavi_image_base() -> usize {
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn DllMain(_hmod: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+pub unsafe extern "system" fn DllMain(hmod: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
     match reason {
         DLL_PROCESS_ATTACH => {
+            let mut pinned: HMODULE = std::ptr::null_mut();
+            let _ = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    hmod as *const u16,
+                    &mut pinned,
+                )
+            };
             let _ = std::thread::Builder::new()
                 .name("gta_vi_radio_vol".to_string())
                 .spawn(|| {
