@@ -31,6 +31,92 @@ extern "system" {
     fn CreateMutexW(attrs: *const c_void, initial_owner: i32, name: *const u16) -> HANDLE;
     fn ReleaseMutex(handle: HANDLE) -> i32;
     fn WaitForSingleObject(handle: HANDLE, ms: u32) -> u32;
+    fn AddVectoredExceptionHandler(first: u32, handler: VehHandler) -> *mut c_void;
+    fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
+    fn GetTickCount64() -> u64;
+}
+
+type VehHandler = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+
+#[repr(C)]
+struct ExceptionPointers {
+    record: *mut u32,
+    context: *mut u8,
+}
+
+const CTX_RIP: usize = 0xF8;
+const EXC_ACCESS_VIOLATION: u32 = 0xC000_0005;
+const EXC_GUARD_PAGE: u32 = 0x8000_0001;
+const EXC_IN_PAGE_ERROR: u32 = 0xC000_0006;
+
+std::arch::global_asm!(
+    ".section .text",
+    ".p2align 4",
+    ".globl rv_probe_byte",
+    ".globl rv_probe_insn",
+    ".globl rv_probe_fail",
+    "rv_probe_byte:",
+    "    xor eax, eax",
+    "rv_probe_insn:",
+    "    movzx edx, byte ptr [rcx]",
+    "    mov eax, 1",
+    "rv_probe_fail:",
+    "    ret",
+);
+
+extern "C" {
+    fn rv_probe_byte(addr: usize) -> u32;
+    static rv_probe_insn: u8;
+    static rv_probe_fail: u8;
+}
+
+static PROBE_OK: AtomicBool = AtomicBool::new(false);
+static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn rv_veh(ep: *mut ExceptionPointers) -> i32 {
+    if ep.is_null() || (*ep).record.is_null() || (*ep).context.is_null() {
+        return 0;
+    }
+    let code = *(*ep).record;
+    if code != EXC_ACCESS_VIOLATION && code != EXC_GUARD_PAGE && code != EXC_IN_PAGE_ERROR {
+        return 0;
+    }
+    let rip = (*ep).context.add(CTX_RIP) as *mut u64;
+    if *rip as usize != (&raw const rv_probe_insn) as usize {
+        return 0;
+    }
+    *rip = (&raw const rv_probe_fail) as usize as u64;
+    -1
+}
+
+fn install_probe_handler() -> bool {
+    if PROBE_OK.load(Ordering::Acquire) {
+        return true;
+    }
+    let h = unsafe { AddVectoredExceptionHandler(1, rv_veh) };
+    if h.is_null() {
+        return false;
+    }
+    VEH_HANDLE.store(h as usize, Ordering::Release);
+    let good = 0u64;
+    let ok_good = unsafe { rv_probe_byte(&good as *const u64 as usize) } == 1;
+    let ok_bad = unsafe { rv_probe_byte(0x1000) } == 0;
+    if ok_good && ok_bad {
+        PROBE_OK.store(true, Ordering::Release);
+        true
+    } else {
+        unsafe { RemoveVectoredExceptionHandler(h) };
+        VEH_HANDLE.store(0, Ordering::Release);
+        false
+    }
+}
+
+fn remove_probe_handler() {
+    PROBE_OK.store(false, Ordering::Release);
+    let h = VEH_HANDLE.swap(0, Ordering::AcqRel);
+    if h != 0 {
+        unsafe { RemoveVectoredExceptionHandler(h as *mut c_void) };
+    }
 }
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
@@ -55,15 +141,19 @@ const RVA_PROMPT_REG_ORIENTATION: usize = 0x022D_D400;
 const RVA_PROMPT_UNREG_ORIENTATION: usize = 0x022D_D4E0;
 const ENTRY_PROMPT_REG_ORIENTATION: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57];
 const ENTRY_PROMPT_UNREG_ORIENTATION: &[u8] = &[0x56, 0x0F, 0xB7, 0x41, 0x28, 0x48, 0x85, 0xC0, 0x74, 0x71];
-// RetainedUI (`fwuiSystemManager` -> `MV_ButtonPrompts` -> `SP_SpacerStack`) bottom-left anchor:
-// Anchors native wheel prompts to `HALIGN_LEFT, leftMargin = 64.0` while the Radio Wheel is open in a vehicle
-// (the minimap hides automatically when the wheel opens), keeping prompts 100% clear of the bottom-right Vehicle Stats card!
+// RetainedUI (`fwuiSystemManager` -> `MV_ButtonPrompts` -> `VB_Prompts` -> `PAN_PromptStripPositioner` -> `SP_SpacerStack`)
+// bottom-left anchor: aligns the full prompt container chain to `HALIGN_LEFT` with 64px edge margin on
+// `PAN_PromptStripPositioner` while the Radio Wheel is open in a vehicle (the minimap hides automatically
+// when the wheel opens), keeping prompts flush in the bottom-left safezone and clear of the Vehicle Stats card!
 const RVA_GAME_UI_ROOT_PTR: usize = 0x0999_ABB0;
 const FWUI_SYS_MGR_DELTA: usize = 0x7058;
 const RVA_UI_INVALIDATE_LAYOUT: usize = 0x00CD_CEB0;
 const ENTRY_UI_INVALIDATE_LAYOUT: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x49, 0x70];
 const HASH_SP_SPACER_STACK: u32 = 0xF26B_8A3A;
 const HASH_PAN_PROMPT_POS: u32 = 0x817F_94DE;
+const HASH_PAN_PROMPT_POS_LC: u32 = 0xD432_88D9;
+const HASH_VB_PROMPTS: u32 = 0x07D0_E461;
+const HASH_VB_PROMPTS_LC: u32 = 0x282C_1C86;
 const RVA_CONTROL_HASH_MAP: usize = 0x0AB7_7B90;
 const RVA_RAGE_ALLOC: usize = 0x04F9_7130;
 const RVA_UIPROMPT_PARAMS_CTOR: usize = 0x05A7_4910;
@@ -136,11 +226,63 @@ fn is_canon(p: usize) -> bool {
     p >= 0x10000 && p < 0x0000_8000_0000_0000
 }
 
+#[inline]
+fn probe_readable_range(addr: usize, end: usize) -> bool {
+    let now = unsafe { GetTickCount64() };
+    let first_page = addr & !0xFFF;
+    let last_page = (end - 1) & !0xFFF;
+    let bad_cached = TLS_BAD_PAGES.with(|c| {
+        let mut cache = c.borrow_mut();
+        for &(pg, ts) in cache.iter() {
+            if pg >= first_page && pg <= last_page && now.wrapping_sub(ts) < 250 {
+                return true;
+            }
+        }
+        let mut cur = addr;
+        loop {
+            if unsafe { rv_probe_byte(cur) } == 0 {
+                cache.rotate_right(1);
+                cache[0] = (cur & !0xFFF, now);
+                return true;
+            }
+            let next = (cur & !0xFFF).wrapping_add(0x1000);
+            if next >= end || next < cur {
+                break;
+            }
+            cur = next;
+        }
+        false
+    });
+    !bad_cached
+}
+
+thread_local! {
+    static TLS_BAD_PAGES: std::cell::RefCell<[(usize, u64); 8]> = const { std::cell::RefCell::new([(0, 0); 8]) };
+    static TLS_WRITE_CACHE: std::cell::RefCell<[(usize, usize, bool, u64); 16]> =
+        const { std::cell::RefCell::new([(0, 0, false, 0); 16]) };
+}
+
 fn is_mem(addr: usize, len: usize, write: bool) -> bool {
     if !is_canon(addr) || len == 0 {
         return false;
     }
     let Some(end) = addr.checked_add(len) else { return false };
+    if !write && PROBE_OK.load(Ordering::Acquire) {
+        return probe_readable_range(addr, end);
+    }
+    let now = unsafe { GetTickCount64() };
+    if write {
+        if let Some(ok) = TLS_WRITE_CACHE.with(|c| {
+            for &(b, e, ok, ts) in c.borrow().iter() {
+                if b <= addr && end <= e && now.wrapping_sub(ts) < 250 {
+                    return Some(ok);
+                }
+            }
+            None
+        }) {
+            return ok;
+        }
+    }
     let mut cur = addr;
     while cur < end {
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -153,10 +295,19 @@ fn is_mem(addr: usize, len: usize, write: bool) -> bool {
         } else {
             PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
         };
-        if (mbi.Protect & mask) == 0 {
+        let ok = (mbi.Protect & mask) != 0;
+        let rbase = mbi.BaseAddress as usize;
+        let next = rbase.saturating_add(mbi.RegionSize);
+        if write && next > rbase {
+            TLS_WRITE_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                cache.rotate_right(1);
+                cache[0] = (rbase, next, ok, now);
+            });
+        }
+        if !ok {
             return false;
         }
-        let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
         if next <= cur { return false; }
         cur = next;
     }
@@ -186,7 +337,26 @@ fn is_focused() -> bool {
     }
 }
 
-fn read_xinput() -> u16 {
+fn read_iopad_buttons(base: usize) -> u16 {
+    const RVA_IOPAD_ARRAY: usize = 0x09AB_1CE0;
+    const IOPAD_STRIDE: usize = 0x04B0;
+    if !is_canon(base) || !is_mem(base + RVA_IOPAD_ARRAY, 4 * IOPAD_STRIDE, false) {
+        return 0;
+    }
+    let mut m = 0u16;
+    for i in 0..4usize {
+        let pad = base + RVA_IOPAD_ARRAY + i * IOPAD_STRIDE;
+        if unsafe { *((pad + 0x28) as *const u8) } != 1 {
+            continue;
+        }
+        let bits = unsafe { *((pad + 0x4A8) as *const u32) };
+        if (bits & (1 << 4)) != 0 { m |= 0x8000; }  // Y
+        if (bits & (1 << 15)) != 0 { m |= 0x0004; } // D-Pad Left
+    }
+    m
+}
+
+fn read_xinput(base: usize) -> u16 {
     let mut m = 0u16;
     for i in 0..4u32 {
         let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
@@ -194,7 +364,7 @@ fn read_xinput() -> u16 {
             m |= st.Gamepad.wButtons;
         }
     }
-    m
+    m | read_iopad_buttons(base)
 }
 
 unsafe fn set_prompt_flag(base: usize, p: usize, flag: u32, v: bool) {
@@ -342,34 +512,98 @@ unsafe fn find_button_prompts_spacer(base: usize) -> Option<usize> {
     None
 }
 
-unsafe fn set_prompt_strip_left(base: usize, layout_ok: bool, anchor_left: bool) {
+unsafe fn set_prompt_strip_left(base: usize, layout_ok: bool, anchor_left: bool) -> bool {
     if !layout_ok {
-        return;
+        return false;
     }
     let Some(spacer) = (unsafe { find_button_prompts_spacer(base) }) else {
-        return;
+        return false;
     };
     if !is_mem(spacer + 0x30, 0x38, true) {
-        return;
+        return false;
     }
     let target_ha: i32 = if anchor_left { 0 } else { 2 }; // HALIGN_LEFT vs HALIGN_RIGHT
-    let target_lm: f32 = if anchor_left { 64.0 } else { 0.0 };
     let lm_ptr = (spacer + 0x30) as *mut f32;
     let rm_ptr = (spacer + 0x38) as *mut f32;
     let ha_ptr = (spacer + 0x60) as *mut i32;
     let cur_lm = unsafe { *lm_ptr };
     let cur_rm = unsafe { *rm_ptr };
     let cur_ha = unsafe { *ha_ptr };
-    if cur_ha != target_ha || (cur_lm - target_lm).abs() > 0.5 || cur_rm.abs() > 0.5 {
+    let mut changed = false;
+    if cur_ha != target_ha || cur_lm.abs() > 0.5 || cur_rm.abs() > 0.5 {
         unsafe {
             *ha_ptr = target_ha;
-            *lm_ptr = target_lm;
+            *lm_ptr = 0.0;
             *rm_ptr = 0.0;
+        }
+        changed = true;
+    }
+
+    let mut pan_node: Option<usize> = None;
+    let mut vb_node: Option<usize> = None;
+    if is_mem(spacer + 0x70, 8, false) {
+        let pan = unsafe { *((spacer + 0x70) as *const usize) };
+        if is_canon(pan)
+            && is_mem(pan + 0x134, 4, false)
+            && is_mem(pan + 0x30, 0x38, true)
+        {
+            let pan_h = unsafe { *((pan + 0x134) as *const u32) };
+            if pan_h == HASH_PAN_PROMPT_POS || pan_h == HASH_PAN_PROMPT_POS_LC {
+                pan_node = Some(pan);
+                let pan_target_lm: f32 = if anchor_left { 64.0 } else { 0.0 };
+                let pan_target_rm: f32 = if anchor_left { 0.0 } else { 64.0 };
+                let pan_lm_ptr = (pan + 0x30) as *mut f32;
+                let pan_rm_ptr = (pan + 0x38) as *mut f32;
+                let pan_ha_ptr = (pan + 0x60) as *mut i32;
+                let pan_cur_lm = unsafe { *pan_lm_ptr };
+                let pan_cur_rm = unsafe { *pan_rm_ptr };
+                let pan_cur_ha = unsafe { *pan_ha_ptr };
+                if pan_cur_ha != target_ha
+                    || (pan_cur_lm - pan_target_lm).abs() > 0.5
+                    || (pan_cur_rm - pan_target_rm).abs() > 0.5
+                {
+                    unsafe {
+                        *pan_ha_ptr = target_ha;
+                        *pan_lm_ptr = pan_target_lm;
+                        *pan_rm_ptr = pan_target_rm;
+                    }
+                    changed = true;
+                }
+                if is_mem(pan + 0x70, 8, false) {
+                    let vb = unsafe { *((pan + 0x70) as *const usize) };
+                    if is_canon(vb)
+                        && is_mem(vb + 0x134, 4, false)
+                        && is_mem(vb + 0x60, 8, true)
+                    {
+                        let vb_h = unsafe { *((vb + 0x134) as *const u32) };
+                        if vb_h == HASH_VB_PROMPTS || vb_h == HASH_VB_PROMPTS_LC {
+                            vb_node = Some(vb);
+                            let vb_ha_ptr = (vb + 0x60) as *mut i32;
+                            if unsafe { *vb_ha_ptr } != target_ha {
+                                unsafe { *vb_ha_ptr = target_ha };
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if changed {
+        unsafe {
             let inv: unsafe extern "win64" fn(usize) =
                 std::mem::transmute(base + RVA_UI_INVALIDATE_LAYOUT);
             inv(spacer);
+            if let Some(pan) = pan_node {
+                inv(pan);
+            }
+            if let Some(vb) = vb_node {
+                inv(vb);
+            }
         }
     }
+    true
 }
 
 fn cycle_5step() {
@@ -403,33 +637,99 @@ unsafe fn get_earbuds_emitter_if_equipped(base: usize) -> usize {
     }
 }
 
-/// Exact read-only replica of GTA VI's `IsQuickSelectWheelOpen` (`0x1420E6350` -> `0x1400E87B0` -> `0x145229570`).
-/// True ONLY while `hud_quick_select` (`0x2C79_0E9C` in `CUiHudManager 0x0999_ABD8`) is genuinely open.
-fn is_hud_quick_select_open(base: usize) -> bool {
-    const RVA_UI_HUD_MGR_PTR: usize = 0x0999_ABD8;
-    const RVA_HUD_STD_STATE_VFN: usize = 0x04DF_8430;
-    const RVA_QUICK_SELECT_ALT_PTR: usize = 0x09DC_62D0;
-    const HUD_QUICK_SELECT: u32 = 0x2C79_0E9C;
-    if !is_canon(base) {
-        return false;
+/// Binary-verified helper: locates `SV_ContentList` (`0x36F9_5C45`) inside `fwuiSystemManager`
+/// and returns `AudioMenuTray`'s `item_cnt` (`>= 15` on RADIO tab, `<= 10` on VEHICLE / ON DEMAND).
+fn find_audio_menu_tray_item_count(base: usize) -> Option<i32> {
+    const HASH_SV_CONTENT_LIST_CS: u32 = 0x36F9_5C45;
+    const HASH_SV_CONTENT_LIST_LO: u32 = 0x029D_734B;
+    const HASH_AUDIO_MENU_TRAY_CS: u32 = 0x5536_C725;
+    const HASH_AUDIO_MENU_TRAY_LO: u32 = 0x7B4C_78D0;
+
+    if !is_mem(base + RVA_GAME_UI_ROOT_PTR, 8, false) {
+        return None;
     }
-    if is_mem(base + RVA_QUICK_SELECT_ALT_PTR, 8, false) {
-        let p = unsafe { *((base + RVA_QUICK_SELECT_ALT_PTR) as *const usize) };
-        if is_canon(p) && is_mem(p + 0x0C, 1, false) && unsafe { *((p + 0x0C) as *const u8) } != 0 {
-            return true;
+    let root_off = unsafe { *((base + RVA_GAME_UI_ROOT_PTR) as *const usize) };
+    if !is_canon(root_off) {
+        return None;
+    }
+    let sys_mgr = root_off.wrapping_add(FWUI_SYS_MGR_DELTA);
+    if !is_mem(sys_mgr + 0x1C, 0x10, false) {
+        return None;
+    }
+    let total = unsafe { *((sys_mgr + 0x1C) as *const u32) } as usize;
+    let sys_arr = unsafe { *((sys_mgr + 0x20) as *const usize) };
+    if total == 0 || total > 128 || !is_canon(sys_arr) || !is_mem(sys_arr, total * 8, false) {
+        return None;
+    }
+    for si in 0..total {
+        let sys = unsafe { *((sys_arr + si * 8) as *const usize) };
+        if !is_canon(sys) || !is_mem(sys + 0x12E4, 0x20, false) {
+            continue;
+        }
+        let cnt = unsafe { *((sys + 0x12E4) as *const u32) } as usize;
+        let arr = unsafe { *((sys + 0x12E8) as *const usize) };
+        let flags = unsafe { *((sys + 0x12F8) as *const usize) };
+        if cnt == 0 || cnt > 65_536 || !is_canon(arr) || !is_mem(arr, cnt * 8, false) {
+            continue;
+        }
+        let flags_ok = is_canon(flags) && is_mem(flags, cnt, false);
+        for i in 0..cnt {
+            if flags_ok && (unsafe { *((flags + i) as *const u8) } & 4) != 0 {
+                continue;
+            }
+            let obj = unsafe { *((arr + i * 8) as *const usize) };
+            if !is_canon(obj) || !is_mem(obj, 0x140, false) {
+                continue;
+            }
+            let h = unsafe { *((obj + 0x134) as *const u32) };
+            if h != HASH_SV_CONTENT_LIST_CS && h != HASH_SV_CONTENT_LIST_LO {
+                continue;
+            }
+            let beh_set = unsafe { *((obj + 0x78) as *const usize) };
+            if !is_canon(beh_set) || !is_mem(beh_set, 0x10, false) {
+                continue;
+            }
+            let b_arr = unsafe { *(beh_set as *const usize) };
+            let b_cnt = unsafe { *((beh_set + 0x08) as *const u16) } as usize;
+            if b_cnt == 0 || b_cnt > 64 || !is_canon(b_arr) || !is_mem(b_arr, b_cnt * 8, false) {
+                continue;
+            }
+            for j in 0..b_cnt {
+                let beh = unsafe { *((b_arr + j * 8) as *const usize) };
+                if !is_canon(beh) || !is_mem(beh, 0x1B8, false) {
+                    continue;
+                }
+                let nav_id = unsafe { *((beh + 0x1AC) as *const u32) };
+                if nav_id == HASH_AUDIO_MENU_TRAY_CS || nav_id == HASH_AUDIO_MENU_TRAY_LO {
+                    return Some(unsafe { *((beh + 0x1A8) as *const u32) } as i32);
+                }
+            }
         }
     }
-    if !is_mem(base + RVA_UI_HUD_MGR_PTR, 8, false) {
-        return false;
+    None
+}
+
+/// Returns `(quick_select_open, is_radio_tab_open)`:
+/// - `quick_select_open`: true while `hud_quick_select` (`0x2C79_0E9C`) is open.
+/// - `is_radio_tab_open`: true ONLY on the `RADIO` tab of `inventory_audio_menu` (`0x9A00_EF05`),
+///   rejecting the `VEHICLE` options tab, `ON DEMAND` podcasts tab, tracklist overlay, and weapon/trunk wheels.
+fn query_radio_wheel_state(base: usize) -> (bool, bool) {
+    const RVA_UI_HUD_MGR_PTR: usize = 0x0999_ABD8;
+    const RVA_HUD_STD_STATE_VFN: usize = 0x04DF_8430;
+    const HUD_QUICK_SELECT: u32 = 0x2C79_0E9C;
+    const ACT_INVENTORY_AUDIO_MENU: u32 = 0x9A00_EF05;
+
+    if !is_canon(base) || !is_mem(base + RVA_UI_HUD_MGR_PTR, 8, false) {
+        return (false, false);
     }
     let mgr = unsafe { *((base + RVA_UI_HUD_MGR_PTR) as *const usize) };
     if !is_canon(mgr) || !is_mem(mgr + 0x20, 0x10, false) {
-        return false;
+        return (false, false);
     }
     let data = unsafe { *((mgr + 0x20) as *const usize) };
     let count = unsafe { *((mgr + 0x28) as *const u16) } as usize;
     if count == 0 || count > 2048 || !is_canon(data) || !is_mem(data, count * 16, false) {
-        return false;
+        return (false, false);
     }
     let mut lo = 0usize;
     let mut hi = count;
@@ -443,24 +743,56 @@ fn is_hud_quick_select_open(base: usize) -> bool {
         }
     }
     if lo >= count {
-        return false;
+        return (false, false);
     }
     let entry = data + lo * 16;
     if unsafe { *(entry as *const u32) } != HUD_QUICK_SELECT {
-        return false;
+        return (false, false);
     }
     let comp = unsafe { *((entry + 0x08) as *const usize) };
     if !is_canon(comp) || !is_mem(comp, 0x40, false) {
-        return false;
+        return (false, false);
     }
     let vtbl = unsafe { *(comp as *const usize) };
     if !is_canon(vtbl) || !is_mem(vtbl + 0x28, 8, false) {
-        return false;
+        return (false, false);
     }
     if unsafe { *((vtbl + 0x28) as *const usize) } != base + RVA_HUD_STD_STATE_VFN {
-        return false;
+        return (false, false);
     }
-    unsafe { *((comp + 0x3A) as *const u8) == 2 && *((comp + 0x38) as *const u16) == 0 }
+    let open = unsafe { *((comp + 0x3A) as *const u8) == 2 && *((comp + 0x38) as *const u16) == 0 };
+    if !open {
+        return (false, false);
+    }
+    let stack = unsafe { *((comp + 0x20) as *const usize) };
+    let fallback = unsafe { *((comp + 0x30) as *const u32) };
+    let activity_hash = if is_canon(stack) && is_mem(stack + 0x04, 12, false) {
+        let cnt = unsafe { *((stack + 0x04) as *const u32) } as usize;
+        if cnt > 0 && cnt <= 64 {
+            let arr = unsafe { *((stack + 0x08) as *const usize) };
+            if is_canon(arr) && is_mem(arr + (cnt - 1) * 8, 8, false) {
+                let top = unsafe { *((arr + (cnt - 1) * 8) as *const usize) };
+                if is_canon(top) && is_mem(top + 0x08, 4, false) {
+                    unsafe { *((top + 0x08) as *const u32) }
+                } else {
+                    fallback
+                }
+            } else {
+                fallback
+            }
+        } else {
+            fallback
+        }
+    } else {
+        fallback
+    };
+    if activity_hash != ACT_INVENTORY_AUDIO_MENU {
+        return (true, false);
+    }
+    if let Some(item_cnt) = find_audio_menu_tray_item_count(base) {
+        return (true, item_cnt >= 15);
+    }
+    (true, true)
 }
 
 fn worker(base: usize) {
@@ -532,10 +864,10 @@ fn worker(base: usize) {
             }
         }
 
-        let wheel_ui_open = is_hud_quick_select_open(base);
+        let (wheel_ui_open, radio_tab_open) = query_radio_wheel_state(base);
         let kbd_focused = is_focused() && !paused;
-        let pad = if !paused { read_xinput() } else { 0 };
-        let wheel_held = can_control && !paused && wheel_ui_open && (pad & 0x0004) != 0;
+        let pad = if !paused { read_xinput(base) } else { 0 };
+        let wheel_held = can_control && !paused && radio_tab_open;
 
         let p = unsafe { ensure_vol_prompt(base) };
         if is_canon(p) {
@@ -575,17 +907,19 @@ fn worker(base: usize) {
             let want_left = wheel_held && in_veh;
             if want_left && !anchored_left {
                 let _guard = SharedPromptGuard::lock();
-                unsafe { set_prompt_strip_left(base, layout_ok, true) };
-                anchored_left = true;
+                if unsafe { set_prompt_strip_left(base, layout_ok, true) } {
+                    anchored_left = true;
+                }
             } else if !wheel_ui_open && anchored_left {
                 let _guard = SharedPromptGuard::lock();
-                unsafe { set_prompt_strip_left(base, layout_ok, false) };
+                let _ = unsafe { set_prompt_strip_left(base, layout_ok, false) };
                 anchored_left = false;
             }
         }
 
         if can_control && !paused {
-            let ctrl = kbd_focused && unsafe { GetAsyncKeyState(0x11) } < 0;
+            let ctrl = kbd_focused
+                && unsafe { GetAsyncKeyState(0x11) < 0 || GetAsyncKeyState(0xA2) < 0 || GetAsyncKeyState(0xA3) < 0 };
             let k_cyc = wheel_held && (pad & 0x8000) != 0;
             let k_up = ctrl && unsafe { GetAsyncKeyState(0x21) } < 0;   // Ctrl+PageUp
             let k_dn = ctrl && unsafe { GetAsyncKeyState(0x22) } < 0;   // Ctrl+PageDown
@@ -632,7 +966,7 @@ fn worker(base: usize) {
     }
     if anchored_left {
         let _guard = SharedPromptGuard::lock();
-        unsafe { set_prompt_strip_left(base, layout_ok, false) };
+        let _ = unsafe { set_prompt_strip_left(base, layout_ok, false) };
     }
     if horiz_handle != 0xFFFF_FFFF && orient_ok && is_mem(base + RVA_PROMPT_GROUP_MGR_PTR, 8, false) {
         let mgr = unsafe { *((base + RVA_PROMPT_GROUP_MGR_PTR) as *const usize) };
@@ -693,14 +1027,17 @@ pub unsafe extern "system" fn DllMain(hmod: HMODULE, reason: u32, _reserved: *mu
             let _ = std::thread::Builder::new()
                 .name("gta_vi_radio_vol".to_string())
                 .spawn(|| {
+                    let _ = install_probe_handler();
                     for _ in 0..300 {
                         let base = find_gtavi_image_base();
                         if is_canon(base) {
                             worker(base);
+                            remove_probe_handler();
                             return;
                         }
                         unsafe { Sleep(250) };
                     }
+                    remove_probe_handler();
                 });
         }
         DLL_PROCESS_DETACH => SHUTDOWN.store(true, Ordering::Release),
