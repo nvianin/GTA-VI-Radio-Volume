@@ -603,7 +603,11 @@ unsafe fn set_prompt_strip_left(base: usize, layout_ok: bool, anchor_left: bool)
             }
         }
     }
-    true
+    let complete = pan_node.is_some() && vb_node.is_some();
+    if !anchor_left && !complete {
+        CACHED_SPACER.store(0, Ordering::Release);
+    }
+    anchor_left || complete
 }
 
 fn cycle_5step() {
@@ -864,7 +868,7 @@ fn worker(base: usize) {
             }
         }
 
-        let (wheel_ui_open, radio_tab_open) = query_radio_wheel_state(base);
+        let (_, radio_tab_open) = query_radio_wheel_state(base);
         let kbd_focused = is_focused() && !paused;
         let pad = if !paused { read_xinput(base) } else { 0 };
         let wheel_held = can_control && !paused && radio_tab_open;
@@ -910,10 +914,11 @@ fn worker(base: usize) {
                 if unsafe { set_prompt_strip_left(base, layout_ok, true) } {
                     anchored_left = true;
                 }
-            } else if !wheel_ui_open && anchored_left {
+            } else if !want_left && anchored_left {
                 let _guard = SharedPromptGuard::lock();
-                let _ = unsafe { set_prompt_strip_left(base, layout_ok, false) };
-                anchored_left = false;
+                if unsafe { set_prompt_strip_left(base, layout_ok, false) } {
+                    anchored_left = false;
+                }
             }
         }
 
